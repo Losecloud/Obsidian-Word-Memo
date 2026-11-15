@@ -133,7 +133,23 @@ const dictFileName = (varName, ext) => sanitizeDictVarName(varName).replace(/_DI
 // JSON 词典没有 var 声明，按文件名约定推导变量名：word-roots-dict.json → WORD_ROOTS_DICT
 const dictVarNameFromFile = (fname) => String(fname).replace(/-dict\.json$/i, '').replace(/-/g, '_').toUpperCase() + '_DICT';
 // 词典清单里的显示名覆盖（文件名保持英文，供路径与变量名推导）
-const DICT_DISPLAY_NAMES = { 'englishwords-dict.json': '基础词典' };
+// 必须与 tools/web2ob.py 的 DICT_CATALOG 名称一致：下载/重装任一词典时都不能把其他词典退回文件名
+const DICT_DISPLAY_NAMES = {
+    'englishwords-dict.json': '基础词典 Basic',
+    'youci-dict.json': '优词词根 Youci Root',
+    'collins柯林斯英语同义词字典_collins_thesaurus_darkdickens-dict.json': '柯林斯同义词 Collins Thesaurus',
+    '牛津同义词词词典-dict.json': '牛津同义词 Oxford Thesaurus',
+    '英语词根词缀词频-dict.json': '词根词缀词频 Roots & Affixes',
+    'collins-dict.json': '柯林斯高阶 Collins COBUILD',
+    'oaldpe10-lite-dict.json': '牛津10简明 OALD10 Lite'
+};
+// 文件名推不出正式名时，沿用清单里已有的非占位名；避免重新下载基础词典后
+// 其他词典（如牛津10简明）被写成文件名占位并长期显示兜底名
+function dictNameFor(fname, stem, existingName) {
+    if (DICT_DISPLAY_NAMES[fname]) return DICT_DISPLAY_NAMES[fname];
+    if (existingName && !/^[a-z0-9_\-]+$/i.test(String(existingName))) return existingName;
+    return stem;
+}
 // 更新 data/dict-manifest.js：只 upsert 本次导入的词典条目，保留其余条目原样。
 // 不用整表重扫，避免抹掉已有条目的 mdd 资源目录（如 oaldpe 的样式/发音）等字段
 // varNameHint：JSON 内容无法解析出变量名，由调用方（/save-dict 请求）显式提供
@@ -156,7 +172,8 @@ function upsertDictManifest(dataDir, fname, content, varNameHint) {
     // 资源目录按文件名主干探测，与显示名无关——若按 name（可能被 DICT_DISPLAY_NAMES 改写成中文）探测，
     // 一旦词典配了显示名就找不到 data/<主干>/ 资源目录，样式会静默失效
     const stem = fname.replace(/-dict\.(js|json)$/i, '');
-    const name = DICT_DISPLAY_NAMES[fname] || stem;
+    const prev = list.find((x) => x && x.file === fname);
+    const name = dictNameFor(fname, stem, prev && prev.name);
     const entry = { file: fname, name: name, varName: varName };
     if (/-dict\.json$/i.test(fname)) entry.format = 'json';
     // 同名资源目录存在则记录 mdd（词条 HTML 中的图片/音频/CSS 均相对该目录解析）
@@ -204,7 +221,8 @@ async function upsertDictManifestByAdapter(adapter, dataDir, fname, content, var
     } catch (e) { /* 无清单或格式异常：从空表开始 */ }
     if (!Array.isArray(list)) list = [];
     const stem = fname.replace(/-dict\.(js|json)$/i, '');
-    const entry = { file: fname, name: DICT_DISPLAY_NAMES[fname] || stem, varName: varName };
+    const prev = list.find((x) => x && x.file === fname);
+    const entry = { file: fname, name: dictNameFor(fname, stem, prev && prev.name), varName: varName };
     if (/-dict\.json$/i.test(fname)) entry.format = 'json';
     let mdd = '';
     try { if (await adapter.exists(dataDir + '/' + stem)) mdd = stem; } catch (e) { /* 忽略探测失败 */ }
@@ -699,10 +717,31 @@ async function extractAppBundle(vaultBase, adapter) {
         }
     } catch (e) { /* 忽略：无 data 目录或读取失败 */ }
 
+    // 修正清单里被历史版本写成文件名的显示名（如重下基础词典后牛津10简明变成 oaldpe10-lite）：
+    // 每次加载都对账一次，修好落盘清单，旧视图/旧缓存也不会再读到占位名
+    try {
+        const mf = target + '/data/dict-manifest.js';
+        let txt = '';
+        if (fs) { try { txt = fs.readFileSync(mf, 'utf8'); } catch (e) { /* 无清单 */ } }
+        else { try { txt = await readTextFile(mf, adapter); } catch (e) { /* 无清单 */ } }
+        const arr = /\[[\s\S]*\]/.exec(txt || '');
+        if (arr) {
+            const list = JSON.parse(arr[0]) || [];
+            let changed = false;
+            list.forEach((m) => {
+                const official = m && m.file ? DICT_DISPLAY_NAMES[m.file] : '';
+                if (official && m.name !== official) { m.name = official; changed = true; }
+            });
+            if (changed) {
+                const out = '// 自动生成：浏览器导入或 tools/convert-mdx.js 更新，请勿手改\nvar DICT_MANIFEST = ' + JSON.stringify(list, null, 1) + ';\n';
+                if (fs) fs.writeFileSync(mf, out, 'utf8');
+                else await writeTextFile(mf, out, adapter);
+            }
+        }
+    } catch (e) { /* 忽略 */ }
+
     return target;
 }
-
-// 解压 base64 包为 Buffer：桌面 Node zlib，移动端 DecompressionStream('gzip')
 async function decompressBundle(b64) {
     if (zlib) {
         // 桌面端走 Node 同步解压（速度最快）；Buffer.from(...,'base64') 直接给 zlib.gunzipSync 即可
