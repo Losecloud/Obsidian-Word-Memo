@@ -150,6 +150,16 @@ function dictNameFor(fname, stem, existingName) {
     if (existingName && !/^[a-z0-9_\-]+$/i.test(String(existingName))) return existingName;
     return stem;
 }
+// 更新为另一种格式时，删掉同名的旧格式文件，避免磁盘上同时存在两份内容不同的词典
+function removeTwinDictFile(dataDir, fname) {
+    const twin = /-dict\.json$/i.test(fname)
+        ? fname.replace(/-dict\.json$/i, '-dict.js')
+        : fname.replace(/-dict\.js$/i, '-dict.json');
+    try {
+        const p = path.join(dataDir, twin);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch (e) { /* 忽略 */ }
+}
 // 更新 data/dict-manifest.js：只 upsert 本次导入的词典条目，保留其余条目原样。
 // 不用整表重扫，避免抹掉已有条目的 mdd 资源目录（如 oaldpe 的样式/发音）等字段
 // varNameHint：JSON 内容无法解析出变量名，由调用方（/save-dict 请求）显式提供
@@ -169,6 +179,8 @@ function upsertDictManifest(dataDir, fname, content, varNameHint) {
         if (arr) list = JSON.parse(arr[0]);
     } catch (e) { /* 无清单或格式异常：从空表开始 */ }
     if (!Array.isArray(list)) list = [];
+    // 同一 varName 只保留本次文件：更新词典时清掉旧的另一种格式条目（如旧的 *.js）
+    list = list.filter((x) => !(x && x.varName === varName && x.file !== fname));
     // 资源目录按文件名主干探测，与显示名无关——若按 name（可能被 DICT_DISPLAY_NAMES 改写成中文）探测，
     // 一旦词典配了显示名就找不到 data/<主干>/ 资源目录，样式会静默失效
     const stem = fname.replace(/-dict\.(js|json)$/i, '');
@@ -896,6 +908,65 @@ async function listDir(p, adapter) {
     return (result && result.files) ? result.files.map((f) => f.split('/').pop()) : [];
 }
 
+// ===== 微信读书 Skill 版本自动获取 =====
+// 官方要求每次请求携带 skill_version，且版本号会随官方包升级。为避免硬编码过期后功能中断，
+// 这里直接从官方 skills 包（zip）里读取 SKILL.md 的 version 字段，运行时自动取最新值。
+// ZIP 解析只处理「中心目录 + 单个条目」，足以读取 28KB 的官方包。
+function findZipEntry(u8, suffix) {
+    if (!u8 || u8.length < 22) return null;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const min = Math.max(0, u8.length - 0xFFFF - 22);
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= min; i--) {
+        if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return null;
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    const dec = new TextDecoder('utf-8');
+    for (let n = 0; n < count; n++) {
+        if (p + 46 > u8.length || dv.getUint32(p, true) !== 0x02014b50) return null;
+        const method = dv.getUint16(p + 10, true);
+        const csize = dv.getUint32(p + 20, true);
+        const nlen = dv.getUint16(p + 28, true);
+        const elen = dv.getUint16(p + 30, true);
+        const clen = dv.getUint16(p + 32, true);
+        const lho = dv.getUint32(p + 42, true);
+        const name = dec.decode(u8.subarray(p + 46, p + 46 + nlen));
+        if (name.slice(-suffix.length) === suffix) {
+            if (lho + 30 > u8.length || dv.getUint32(lho, true) !== 0x04034b50) return null;
+            const ds = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
+            if (ds + csize > u8.length) return null;
+            return { method, data: u8.subarray(ds, ds + csize) };
+        }
+        p += 46 + nlen + elen + clen;
+    }
+    return null;
+}
+
+// 解压 deflate-raw：桌面端走 Node zlib；移动端 WebView 用 DecompressionStream
+async function inflateZipEntry(entry) {
+    if (entry.method === 0) return entry.data;
+    if (entry.method !== 8) throw new Error('不支持的压缩方式：' + entry.method);
+    if (zlib && typeof zlib.inflateRawSync === 'function') {
+        return new Uint8Array(zlib.inflateRawSync(Buffer.from(entry.data)));
+    }
+    if (typeof DecompressionStream === 'function') {
+        const stream = new Blob([entry.data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    throw new Error('当前环境不支持解压');
+}
+
+async function readWereadSkillVersion(bytes) {
+    const entry = findZipEntry(new Uint8Array(bytes), 'SKILL.md');
+    if (!entry) throw new Error('官方包中未找到 SKILL.md');
+    const text = new TextDecoder('utf-8').decode(await inflateZipEntry(entry));
+    const m = /^version:\s*([0-9]+(?:\.[0-9]+)+)\s*$/m.exec(text);
+    if (!m) throw new Error('未能解析版本号');
+    return m[1];
+}
+
 // 内置静态服务：把 vault 根目录以 http://127.0.0.1:<随机端口> 暴露，
 // 供 iframe 使用真实 origin 加载（app:// 下外部样式表/脚本会被 Obsidian CSP 拦截）。
 class StaticServer {
@@ -1086,6 +1157,7 @@ class StaticServer {
                     fs.mkdirSync(dataDir, { recursive: true });
                     const fp = path.join(dataDir, safeRaw);
                     fs.writeFileSync(fp, Buffer.concat(chunks));
+                    removeTwinDictFile(dataDir, safeRaw);
                     let varName = /-dict\.json$/i.test(safeRaw) ? dictVarNameFromFile(safeRaw) : '';
                     if (!varName) {
                         const mv = /var\s+([\p{L}_$][\p{L}\p{N}_$]*)\s*=\s*\{/u.exec(fs.readFileSync(fp, 'utf8').slice(0, 4096));
@@ -1118,6 +1190,7 @@ class StaticServer {
                 const fname = safe || dictFileName(varName, /-dict\.json$/i.test(String(file || '')) ? 'json' : 'js');
                 fs.mkdirSync(dataDir, { recursive: true });
                 fs.writeFileSync(path.join(dataDir, fname), content, 'utf8');
+                removeTwinDictFile(dataDir, fname);
                 const r = upsertDictManifest(dataDir, fname, content, varName);
                 send(200, { ok: true, file: fname, count: r.count, mdd: r.mdd });
             } catch (e) {
@@ -1925,6 +1998,71 @@ module.exports = class WordMemoPlugin extends Plugin {
                 } catch (e) {
                     reply(false, 500, { ok: false, error: (e && e.message) || String(e) });
                 }
+                return;
+            }
+            // 自动读取微信读书官方 Skill 最新版本号（页面请求网关前调用，避免 skill_version 硬编码过期）
+            if (action === 'weread-skill-version') {
+                const now = Date.now();
+                // 插件内存缓存 6 小时：版本不会频繁变化，也避免频繁下载官方包
+                if (this._wereadSkillVer && now - (this._wereadSkillVerAt || 0) < 6 * 3600 * 1000) {
+                    reply(true, 200, { version: this._wereadSkillVer });
+                    return;
+                }
+                let version = '', lastErr = '';
+                for (let attempt = 1; attempt <= 2 && !version; attempt++) {
+                    if (attempt > 1) await new Promise(r => setTimeout(r, 800));
+                    try {
+                        // 带时间戳绕过 CDN 缓存，确保拿到当前发布包；限时避免页面长时间等待
+                        const resp = await Promise.race([
+                            requestUrl({
+                                url: 'https://cdn.weread.qq.com/skills/weread-skills.zip?ts=' + Date.now(),
+                                method: 'GET',
+                                throw: false
+                            }),
+                            new Promise((_, reject) => setTimeout(() => reject(new Error('获取官方包超时')), 10000))
+                        ]);
+                        if (resp.status < 200 || resp.status >= 300) throw new Error('HTTP ' + resp.status);
+                        const buf = resp.arrayBuffer ? new Uint8Array(resp.arrayBuffer) : new TextEncoder().encode(resp.text || '');
+                        version = await readWereadSkillVersion(buf);
+                    } catch (e) {
+                        lastErr = (e && e.message) || String(e);
+                    }
+                }
+                if (!version) { reply(false, 502, { error: '获取微信读书 Skill 版本失败：' + lastErr }); return; }
+                this._wereadSkillVer = version;
+                this._wereadSkillVerAt = Date.now();
+                reply(true, 200, { version: version });
+                return;
+            }
+            // 微信读书网关（移动端/桌面通用）：由插件用 requestUrl 直连官方网关，绕过浏览器 CORS，
+            // 不再依赖内置静态服务端口是否已监听，Obsidian 打开即可用
+            if (action === 'weread-call') {
+                const key = String(params.key || '').trim();
+                const body = String(params.body || '');
+                if (key.indexOf('wrk-') !== 0) { reply(false, 400, { errcode: -1, errmsg: '缺少微信读书 API Key（格式 wrk-xxxxxxxx）' }); return; }
+                if (!body) { reply(false, 400, { errcode: -1, errmsg: '请求体为空' }); return; }
+                let resp = null, lastErr = '';
+                // 网络抖动重试一次；HTTP 4xx（如 Key 失效）属于确定性结果，不重试
+                for (let attempt = 1; attempt <= 2 && !resp; attempt++) {
+                    if (attempt > 1) await new Promise(r => setTimeout(r, 800));
+                    try {
+                        resp = await Promise.race([
+                            requestUrl({
+                                url: 'https://i.weread.qq.com/api/agent/gateway',
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+                                body: body,
+                                throw: false
+                            }),
+                            new Promise((_, reject) => setTimeout(() => reject(new Error('上游响应超时')), 20000))
+                        ]);
+                    } catch (e) {
+                        lastErr = (e && e.message) || String(e);
+                        resp = null;
+                    }
+                }
+                if (!resp) { reply(false, 502, { errcode: -1, errmsg: '连接微信读书失败：' + lastErr }); return; }
+                reply(resp.status >= 200 && resp.status < 300, resp.status, resp.text || '');
                 return;
             }
             if (action === 'users') {
